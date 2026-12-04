@@ -1,0 +1,40 @@
+{
+  "n_steps": 1500,
+  "shift_step": 750,
+  "seed": 42,
+  "missing_rate": 0.015,
+  "variables": [
+    "ambient_temp",
+    "load",
+    "coolant_flow",
+    "pressure",
+    "power_draw",
+    "bearing_wear",
+    "vibration",
+    "motor_temp",
+    "fan_noise",
+    "failure"
+  ],
+  "episodes": {
+    "failure_episode_pre_shift": {
+      "regime": "pre_shift",
+      "start_step": 490,
+      "end_step": 514,
+      "demo_step": 498,
+      "ambient_offset": 3.4,
+      "load_offset": 15.0,
+      "wear_offset": 0.25,
+      "description": "Pre-shift thermal overload episode where increasing coolant_flow mitigates failure."
+    },
+    "failure_episode_post_shift": {
+      "regime": "post_shift",
+      "start_step": 1290,
+      "end_step": 1314,
+      "demo_step": 1302,
+      "ambient_offset": 2.2,
+      "load_offset": 20.0,
+      "wear_offset": 0.25,
+      "description": "Post-shift mechanical/thermal overload after coolant fouling; reducing load mitigates failure."
+    }
+  }
+}

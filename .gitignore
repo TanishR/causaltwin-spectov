@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+*.py[cod]
+.pytest_cache/
+data/cache/
+.DS_Store
+.env
+.env.*
+.agents/
+.agents/skills/developing-with-streamlit
+.claude/
+.claude/skills/developing-with-streamlit
+.vscode/
+.idea/
