@@ -67,11 +67,13 @@ Outputs `data/timeseries.csv` (1,500 steps, regime shift at step 750), `data/eve
 ```bash
 .venv/bin/pytest
 ```
-Or verbose mode plus oracle sanity check:
+Or verbose mode plus oracle sanity check and 20-step-per-regime calibration:
 ```bash
 .venv/bin/pytest -v
 .venv/bin/python -m sim.sanity_check
+.venv/bin/python -m sim.calibration --output docs/calibration_report.txt
 ```
+Latest saved calibration summary: [`docs/calibration_report.txt`](docs/calibration_report.txt).
 Or run data generation + full test suite in one command:
 ```bash
 make demo

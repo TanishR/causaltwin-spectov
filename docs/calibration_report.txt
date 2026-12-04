@@ -1,0 +1,17 @@
+=== Calibration & Coverage Report (eval seed=42, calibration_scale=2.0 fitted on seed=999) ===
+
+Regime: pre_shift
+  MAE: baseline=0.0334, intervened=0.0179
+  Coverage strict (all 20): baseline=20/20 (100.0%), intervened=20/20 (100.0%)
+  Coverage oracle > 5%:     baseline=8/8 (100.0%), intervened=5/5 (100.0%)
+  Point inside CI:          20/20 (100.0%)
+  Recommender oracle<=0.15 (all steps with o_base>0.15): 5/7 (71.4%)
+  Recommender oracle<=0.15 (when meets_target=True):    1/1 (100.0%)
+
+Regime: post_shift
+  MAE: baseline=0.0682, intervened=0.0085
+  Coverage strict (all 20): baseline=20/20 (100.0%), intervened=20/20 (100.0%)
+  Coverage oracle > 5%:     baseline=12/12 (100.0%), intervened=7/7 (100.0%)
+  Point inside CI:          20/20 (100.0%)
+  Recommender oracle<=0.15 (all steps with o_base>0.15): 7/11 (63.6%)
+  Recommender oracle<=0.15 (when meets_target=True):    5/5 (100.0%)
