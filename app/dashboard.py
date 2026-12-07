@@ -1,5 +1,7 @@
 """CausalTwin interactive Streamlit dashboard (6-tab Causal Digital Twin)."""
 
+import hashlib
+import pickle
 from pathlib import Path
 from typing import Dict, Tuple
 
@@ -9,7 +11,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-from confidence.bootstrap import bootstrap_edge_stability, estimate_intervention_ci
+from confidence.bootstrap import bootstrap_edge_stability, estimate_intervention_ci, fit_bootstrap_scms
 from confidence.explainer import generate_explanation
 from discovery.granger import run_granger
 from discovery.metrics import evaluate_discovery
@@ -79,8 +81,8 @@ def fit_regime_models(_df: pd.DataFrame, regime: str, model_type: str, code_hash
     return sub, graph, scm
 
 
-@st.cache_data(show_spinner="Computing bootstrap edge stability...")
-def load_bootstrap_edges(_sub_df: pd.DataFrame, regime: str, code_hash: str, n_boot: int = 16):
+@st.cache_data(show_spinner="Computing 50-resample bootstrap edge stability...")
+def load_bootstrap_edges(_sub_df: pd.DataFrame, regime: str, code_hash: str, n_boot: int = 50):
     return bootstrap_edge_stability(
         _sub_df,
         variables=SYSTEM_VARIABLES,
@@ -91,6 +93,37 @@ def load_bootstrap_edges(_sub_df: pd.DataFrame, regime: str, code_hash: str, n_b
         seed=42,
         cache_dir=CACHE_DIR,
     )
+
+
+@st.cache_resource(show_spinner="Fitting 50 block-bootstrap causal models...")
+def load_bootstrap_models(
+    _sub_df: pd.DataFrame,
+    _graph: CausalGraphResult,
+    regime: str,
+    model_type: str,
+    code_hash: str,
+    n_boot: int = 50,
+    block_size: int = 45,
+    seed: int = 42,
+):
+    payload = f"{code_hash}:{regime}:{model_type}:{n_boot}:{block_size}:{seed}:{len(_sub_df)}"
+    key = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+    cache_file = CACHE_DIR / f"boot_models_{key}.pkl"
+    if cache_file.exists():
+        with cache_file.open("rb") as fh:
+            return pickle.load(fh)
+    models = fit_bootstrap_scms(
+        _sub_df,
+        _graph,
+        model_type=model_type,
+        n_boot=n_boot,
+        block_size=block_size,
+        seed=seed,
+    )
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    with cache_file.open("wb") as fh:
+        pickle.dump(models, fh)
+    return models
 
 
 @st.cache_data(show_spinner="Searching minimal causal interventions...")
@@ -116,6 +149,48 @@ def run_cached_recommendation(
         n_mc=250,
         seed=42,
     )
+
+
+def _format_recommendation_tables(
+    rec_df: pd.DataFrame,
+    comp_df: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Apply consistent CI display and negligible-flag rules across Tab 4 tables."""
+    rec_view = rec_df.copy()
+    comp_view = comp_df.copy()
+
+    if not rec_view.empty:
+        no_change = np.isclose(
+            rec_view["predicted_failure_prob"],
+            rec_view["baseline_failure_prob"],
+            atol=1e-4,
+        )
+        rec_view.loc[no_change, "ci_low"] = rec_view.loc[no_change, "baseline_failure_prob"]
+        rec_view.loc[no_change, "ci_high"] = rec_view.loc[no_change, "baseline_failure_prob"]
+
+        ci_includes_base = (
+            (rec_view["ci_low"] <= rec_view["baseline_failure_prob"])
+            & (rec_view["baseline_failure_prob"] <= rec_view["ci_high"])
+        )
+        rec_view["negligible"] = ci_includes_base
+        rec_view.loc[ci_includes_base, "status"] = "negligible"
+        rec_view.loc[~ci_includes_base & (rec_view["status"] == "negligible"), "status"] = "sub_target"
+
+        neg_map = dict(zip(rec_view["variable"], rec_view["negligible"]))
+        comp_view["negligible"] = comp_view["variable"].map(neg_map).fillna(False).astype(bool)
+        is_neg = comp_view["negligible"]
+        comp_view.loc[is_neg & (comp_view["status_flag"] != "spurious_symptom"), "status_flag"] = "negligible"
+        restore_causal = ~is_neg & (comp_view["status_flag"] == "negligible")
+        if restore_causal.any():
+            comp_view.loc[restore_causal, "status_flag"] = np.where(
+                comp_view.loc[restore_causal, "confounded_flag"],
+                "confounded_causal_driver",
+                "causal_driver",
+            )
+    else:
+        comp_view["negligible"] = False
+
+    return rec_view, comp_view
 
 
 def _plot_causal_graph(
@@ -357,6 +432,62 @@ def main() -> None:
                 ),
                 width="stretch",
             )
+            st.markdown(
+                "**Graph Legend** — "
+                "**Edges:** "
+                ":blue[**Blue**] = positive effect (`weight >= 0`), "
+                ":red[**Red**] = negative effect (`weight < 0`), "
+                ":orange[**Orange**] = newly added edge vs previous window; "
+                "**Thickness** = edge strength (`|partial correlation|`, `1.5–4.5 px`; new edges `4.0 px`).  \n"
+                "**Nodes:** "
+                ":green[**Green**] = controllable (`load`, `coolant_flow`), "
+                "**Indigo** = confounder (`ambient_temp`), "
+                ":violet[**Violet**] = degradation state (`bearing_wear`), "
+                ":blue[**Blue**] = sensor (`pressure`, `power_draw`, `vibration`, `motor_temp`), "
+                ":orange[**Orange**] = controllable spurious trap (`fan_noise`), "
+                ":red[**Red**] = failure target (`failure`). `[CTL]` marks controllable variables."
+            )
+
+            failure_in_snap = [e for e in snap.graph.edges if e.target == "failure"]
+            if not failure_in_snap:
+                permissive_parents = (
+                    [f"{src}(t-{lag})" for src, lag in active_scm.equations["failure"].parent_lags]
+                    if "failure" in active_scm.equations
+                    else []
+                )
+                st.info(
+                    "Strict graph found no reliable parent of failure in this window; "
+                    "the risk model uses a more permissive parent set (listed below): "
+                    + (", ".join(f"`{p}`" for p in permissive_parents) if permissive_parents else "none")
+                )
+
+            gt_tab2 = GroundTruthSCM(shift_step=750)
+            true_summary_pairs = {(te.source, te.target) for te in gt_tab2.get_true_edges(active_regime)}
+            true_lagged_triples = {(te.source, te.target, te.lag) for te in gt_tab2.get_true_edges(active_regime)}
+            fan_rows = []
+            for scope_label, g_check in [
+                (f"Viewed Window v{snap.version}", snap.graph),
+                (f"Full Regime ({active_regime})", active_graph),
+            ]:
+                for edge in g_check.edges:
+                    if edge.target == "fan_noise" and edge.source != "motor_temp":
+                        in_gt_sum = (edge.source, edge.target) in true_summary_pairs
+                        in_gt_lag = (edge.source, edge.target, edge.lag) in true_lagged_triples
+                        fan_rows.append(
+                            {
+                                "Scope": scope_label,
+                                "Edge": f"{edge.source}(t-{edge.lag}) -> fan_noise",
+                                "Strength": round(edge.strength, 3),
+                                "p_value": f"{edge.p_value:.2e}",
+                                "In Ground Truth (summary / lag)": f"{in_gt_sum} / {in_gt_lag}",
+                                "False Positive?": "No (true ground-truth edge)" if in_gt_sum else "Yes (false positive)",
+                            }
+                        )
+            st.markdown("**Non-`motor_temp` Incoming Edges to `fan_noise` vs Ground Truth**")
+            if fan_rows:
+                st.dataframe(pd.DataFrame(fan_rows), width="stretch", hide_index=True)
+            else:
+                st.caption("No incoming edges to `fan_noise` other than `motor_temp` in this window/regime (0 false positives).")
         with c_g2:
             st.subheader("Regime Drift Timeline")
             sum_df = dyn_report.summary_dataframe()
@@ -448,10 +579,13 @@ def main() -> None:
         else:
             st.success(rec_report.headline_summary)
 
+        comp_raw = compare_correlation_vs_causal(sub_df, active_scm, history_df, active_graph, horizon=horizon)
+        rec_view, comp_view = _format_recommendation_tables(rec_report.to_dataframe(), comp_raw)
+
         rc1, rc2 = st.columns([3, 2])
         with rc1:
             st.subheader("Ranked Controllable Interventions (Smallest Fix First)")
-            st.dataframe(rec_report.to_dataframe(), width="stretch", hide_index=True)
+            st.dataframe(rec_view, width="stretch", hide_index=True)
         with rc2:
             st.subheader("Correlation Baseline Trap vs CausalTwin")
             cb = rec_report.correlation_baseline
@@ -460,9 +594,8 @@ def main() -> None:
                 f"(r={cb.correlation_with_failure:+.3f} with failure), proposing `{cb.proposed_change_pct:+.0f}%`. "
                 f"Actual causal risk drop: **`{cb.actual_causal_reduction_abs*100:.1f} pp`**."
             )
-            comp_df = compare_correlation_vs_causal(sub_df, active_scm, history_df, active_graph, horizon=horizon)
             st.dataframe(
-                comp_df[["variable", "max_lag_corr_failure", "correlation_rank", "causal_risk_reduction", "causal_rank", "status_flag"]],
+                comp_view[["variable", "max_lag_corr_failure", "correlation_rank", "causal_risk_reduction", "causal_rank", "negligible", "status_flag"]],
                 width="stretch",
                 hide_index=True,
             )
@@ -471,7 +604,15 @@ def main() -> None:
     # TAB 5: EXPLANATION & CONFIDENCE
     # ------------------------------------------------------------------
     with tabs[4]:
-        boot_edges = load_bootstrap_edges(sub_df, active_regime, code_hash=code_hash, n_boot=16)
+        boot_edges = load_bootstrap_edges(sub_df, active_regime, code_hash=code_hash, n_boot=50)
+        boot_models = load_bootstrap_models(
+            sub_df,
+            active_graph,
+            regime=active_regime,
+            model_type=model_type,
+            code_hash=code_hash,
+            n_boot=50,
+        )
 
         bd_checks = [
             check_backdoor_adjustment(sub_df, active_graph, treatment="coolant_flow", outcome="motor_temp", lag=1),
@@ -487,9 +628,10 @@ def main() -> None:
                 interventions={rec_report.best_option.variable: rec_report.best_option.recommended_value},
                 model_type=model_type,
                 horizon=horizon,
-                n_boot=16,
-                n_mc=120,
+                n_boot=len(boot_models),
+                n_mc=250,
                 seed=42,
+                boot_models=boot_models,
                 point_scm=active_scm,
             )
 
@@ -507,14 +649,27 @@ def main() -> None:
 
         ex1, ex2 = st.columns(2)
         with ex1:
-            st.subheader("Bootstrap Edge Stability")
-            st.dataframe(boot_edges.head(15), width="stretch", hide_index=True)
+            st.subheader("Bootstrap Edge Stability (50 resamples)")
+            boot_display = boot_edges.copy()
+            if not boot_display.empty:
+                boot_display["sign_status"] = np.where(
+                    (boot_display["ci_low"] <= 0.0) & (0.0 <= boot_display["ci_high"]),
+                    "unstable sign",
+                    "stable",
+                )
+                boot_display["median_p_value"] = boot_display["median_p_value"].map(lambda p: f"{float(p):.2e}")
+            st.dataframe(boot_display.head(20), width="stretch", hide_index=True)
         with ex2:
             if int_ci is not None:
-                st.subheader("Bootstrap Risk-Reduction Distribution (pp)")
+                st.subheader(f"Bootstrap Risk-Reduction Distribution (pp, n_boot={int_ci.n_boot})")
+                st.caption(
+                    f"Point risk reduction: **{int_ci.point_reduction_abs * 100:.1f} pp** | "
+                    f"90% CI ({int_ci.n_boot} bootstrap models): "
+                    f"**{int_ci.reduction_ci[0] * 100:.1f} to {int_ci.reduction_ci[1] * 100:.1f} pp**"
+                )
                 fig_ci = px.histogram(
                     x=[r * 100 for r in int_ci.sample_reductions],
-                    nbins=10,
+                    nbins=12,
                     labels={"x": "Failure Risk Reduction (percentage points)"},
                 )
                 fig_ci.add_vline(x=int_ci.point_reduction_abs * 100, line_color="green", annotation_text="Point Est")
@@ -525,38 +680,52 @@ def main() -> None:
     # ------------------------------------------------------------------
     with tabs[5]:
         gt = GroundTruthSCM(shift_step=750)
-        true_edges = gt.get_true_edges(active_regime)
-        granger_graph = run_granger(sub_df, variables=SYSTEM_VARIABLES, max_lag=5, alpha=0.01)
+        st.subheader("Graph Discovery Accuracy vs Known SCM (Pre-Shift & Post-Shift)")
+        val_rows = []
+        post_graph_val = active_graph
+        for reg_name in ("pre_shift", "post_shift"):
+            reg_sub, reg_graph, _ = fit_regime_models(df, reg_name, model_type=model_type, code_hash=code_hash)
+            if reg_name == "post_shift":
+                post_graph_val = reg_graph
+            reg_true_edges = gt.get_true_edges(reg_name)
+            reg_granger = run_granger(reg_sub, variables=SYSTEM_VARIABLES, max_lag=5, alpha=0.01)
 
-        m_pcmci_sum = evaluate_discovery(active_graph, true_edges, level="summary")
-        m_pcmci_lag = evaluate_discovery(active_graph, true_edges, level="lagged")
-        m_granger_sum = evaluate_discovery(granger_graph, true_edges, level="summary")
-
-        st.subheader(f"Graph Discovery Accuracy vs Known SCM ({active_regime})")
-        val_rows = [
-            {
-                "Method": "PCMCI (summary)",
-                "Precision": round(m_pcmci_sum.precision, 3),
-                "Recall": round(m_pcmci_sum.recall, 3),
-                "F1": round(m_pcmci_sum.f1, 3),
-                "SHD": m_pcmci_sum.shd,
-            },
-            {
-                "Method": "PCMCI (lagged)",
-                "Precision": round(m_pcmci_lag.precision, 3),
-                "Recall": round(m_pcmci_lag.recall, 3),
-                "F1": round(m_pcmci_lag.f1, 3),
-                "SHD": m_pcmci_lag.shd,
-            },
-            {
-                "Method": "Granger Baseline (summary)",
-                "Precision": round(m_granger_sum.precision, 3),
-                "Recall": round(m_granger_sum.recall, 3),
-                "F1": round(m_granger_sum.f1, 3),
-                "SHD": m_granger_sum.shd,
-            },
-        ]
+            m_pcmci_sum = evaluate_discovery(reg_graph, reg_true_edges, level="summary")
+            m_pcmci_lag = evaluate_discovery(reg_graph, reg_true_edges, level="lagged")
+            m_granger_sum = evaluate_discovery(reg_granger, reg_true_edges, level="summary")
+            for method_name, metrics_obj in [
+                ("PCMCI (summary)", m_pcmci_sum),
+                ("PCMCI (lagged)", m_pcmci_lag),
+                ("Granger Baseline (summary)", m_granger_sum),
+            ]:
+                val_rows.append(
+                    {
+                        "Regime": reg_name,
+                        "Method": method_name,
+                        "Precision": round(metrics_obj.precision, 3),
+                        "Recall": round(metrics_obj.recall, 3),
+                        "F1": round(metrics_obj.f1, 3),
+                        "SHD": metrics_obj.shd,
+                    }
+                )
         st.dataframe(pd.DataFrame(val_rows), width="stretch", hide_index=True)
+
+        coolant_post_edges = [
+            e for e in post_graph_val.edges if e.source == "coolant_flow" and e.target == "motor_temp"
+        ]
+        if coolant_post_edges:
+            edge_desc = ", ".join(
+                f"lag {e.lag} (strength={e.strength:+.3f}, p={e.p_value:.2e})" for e in coolant_post_edges
+            )
+            st.warning(
+                f"Post-shift `coolant_flow -> motor_temp` check: **Present** in discovered post-shift graph "
+                f"({edge_desc}); true post-shift SCM strength is `0.000`."
+            )
+        else:
+            st.info(
+                "Post-shift `coolant_flow -> motor_temp` check: **Absent** (correctly not present in discovered "
+                "post-shift graph; true post-shift SCM strength is `0.000`)."
+            )
 
         st.subheader("Estimated Interventional Effects vs True Oracle SCM")
         probe_cases = [
