@@ -2,8 +2,13 @@
 
 import hashlib
 import pickle
+import sys
 from pathlib import Path
 from typing import Dict, Tuple
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 import numpy as np
 import pandas as pd
@@ -27,7 +32,7 @@ from sim.metadata import CONTROLLABLE_VARIABLES, SYSTEM_VARIABLES, VARIABLE_SPEC
 from sim.scm import GroundTruthSCM
 from simulator.what_if import WhatIfSimulator
 
-DATA_DIR = Path("data")
+DATA_DIR = _REPO_ROOT / "data"
 CACHE_DIR = DATA_DIR / "cache"
 
 # Deterministic layered coordinates so graph evolution across time windows stays readable
